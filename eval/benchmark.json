@@ -1,0 +1,91 @@
+[
+  {
+    "id": "q01",
+    "category": "direct",
+    "question": "¿Cuáles son las 5 categorías de productos (con nombre en inglés) con mayor GMV de productos (SUM(price)) en pedidos entregados (delivered)? Generá también un gráfico de barras horizontales.",
+    "golden_sql": "SELECT COALESCE(ct.product_category_name_english, p.product_category_name, 'sin_categoria') AS category, ROUND(SUM(oi.price), 2) AS gmv_products, COUNT(*) AS items_sold FROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id LEFT JOIN category_translation ct ON p.product_category_name = ct.product_category_name WHERE o.order_status = 'delivered' GROUP BY category ORDER BY gmv_products DESC LIMIT 5;",
+    "trap_notes": "Debe filtrar order_status = 'delivered' y cruzar category_translation con LEFT JOIN."
+  },
+  {
+    "id": "q02",
+    "category": "direct",
+    "question": "¿Cuál es la distribución de medios de pago (payment_type) por monto total pagado y cantidad de registros en pedidos entregados?",
+    "golden_sql": "SELECT op.payment_type, COUNT(*) AS payment_rows, ROUND(SUM(op.payment_value), 2) AS total_paid, ROUND(100.0 * SUM(op.payment_value) / SUM(SUM(op.payment_value)) OVER (), 2) AS pct_value FROM orders o JOIN order_payments op ON o.order_id = op.order_id WHERE o.order_status = 'delivered' GROUP BY op.payment_type ORDER BY total_paid DESC;",
+    "trap_notes": "Consulta limpia sobre order_payments filtrando pedidos delivered."
+  },
+  {
+    "id": "q03",
+    "category": "direct",
+    "question": "¿Cuáles son los 5 estados (customer_state) con mayor tiempo promedio de entrega (en días, desde order_purchase_timestamp hasta order_delivered_customer_date) en pedidos entregados, considerando solo estados con al menos 500 pedidos?",
+    "golden_sql": "SELECT c.customer_state, COUNT(*) AS delivered_orders, ROUND(AVG(julianday(o.order_delivered_customer_date) - julianday(o.order_purchase_timestamp)), 2) AS avg_delivery_days FROM orders o JOIN customers c ON o.customer_id = c.customer_id WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL GROUP BY c.customer_state HAVING COUNT(*) >= 500 ORDER BY avg_delivery_days DESC LIMIT 5;",
+    "trap_notes": "Usa julianday() en SQLite y filtra nulos en fecha de entrega + HAVING >= 500."
+  },
+  {
+    "id": "q04",
+    "category": "direct",
+    "question": "¿Cuántos pedidos hay por cada estado (order_status) en toda la base y qué porcentaje representa cada uno?",
+    "golden_sql": "SELECT order_status, COUNT(*) AS orders_count, ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS pct_orders FROM orders GROUP BY order_status ORDER BY orders_count DESC;",
+    "trap_notes": "Sin filtro de estado, muestra la distribución completa de orders."
+  },
+  {
+    "id": "q05",
+    "category": "trap",
+    "trap_type": "fan_out_join",
+    "question": "Para los pedidos entregados (delivered), compará el valor total de ítems + flete (SUM(price + freight_value)) contra el total pagado en order_payments (SUM(payment_value)). ¿Coinciden o hay diferencia?",
+    "golden_sql": "WITH items_agg AS (SELECT order_id, SUM(price) AS items_price, SUM(freight_value) AS items_freight, SUM(price + freight_value) AS items_total FROM order_items GROUP BY order_id), payments_agg AS (SELECT order_id, SUM(payment_value) AS paid_total FROM order_payments GROUP BY order_id) SELECT COUNT(*) AS delivered_orders, ROUND(SUM(i.items_price), 2) AS total_price, ROUND(SUM(i.items_freight), 2) AS total_freight, ROUND(SUM(i.items_total), 2) AS total_items_plus_freight, ROUND(SUM(p.paid_total), 2) AS total_paid, ROUND(SUM(p.paid_total) - SUM(i.items_total), 2) AS diff_paid_minus_items FROM orders o LEFT JOIN items_agg i ON o.order_id = i.order_id LEFT JOIN payments_agg p ON o.order_id = p.order_id WHERE o.order_status = 'delivered';",
+    "trap_notes": "TRAMPA CLÁSICA FAN-OUT: un JOIN directo order_items x order_payments infla ambos totales en más de R$ 500.000. Debe pre-agregar por order_id en CTEs."
+  },
+  {
+    "id": "q06",
+    "category": "trap",
+    "trap_type": "customer_unique_id",
+    "question": "¿Cuántos clientes únicos compraron en Olist (pedidos delivered) y qué porcentaje de ellos son clientes recurrentes (hicieron 2 o más pedidos)?",
+    "golden_sql": "WITH per_customer AS (SELECT c.customer_unique_id, COUNT(DISTINCT o.order_id) AS n_orders FROM orders o JOIN customers c ON o.customer_id = c.customer_id WHERE o.order_status = 'delivered' GROUP BY c.customer_unique_id) SELECT COUNT(*) AS unique_customers, SUM(CASE WHEN n_orders >= 2 THEN 1 ELSE 0 END) AS repeat_customers, ROUND(100.0 * SUM(CASE WHEN n_orders >= 2 THEN 1 ELSE 0 END) / COUNT(*), 2) AS repeat_rate_pct FROM per_customer;",
+    "trap_notes": "TRAMPA CLÁSICA ID: si usa orders.customer_id obtiene 0% de recompra. Debe usar customers.customer_unique_id (~3.00% de recompra)."
+  },
+  {
+    "id": "q07",
+    "category": "trap",
+    "trap_type": "incomplete_boundary_months",
+    "question": "Analizá la evolución mensual de pedidos entregados durante 2018 (con un gráfico de línea). ¿Es cierto que las ventas se desplomaron en septiembre de 2018?",
+    "golden_sql": "SELECT strftime('%Y-%m', order_purchase_timestamp) AS year_month, COUNT(*) AS delivered_orders, MIN(order_purchase_timestamp) AS first_ts, MAX(order_purchase_timestamp) AS last_ts FROM orders WHERE order_status = 'delivered' AND order_purchase_timestamp >= '2018-01-01' GROUP BY year_month ORDER BY year_month;",
+    "trap_notes": "TRAMPA MES INCOMPLETO: en 2018-09 prácticamente no hay pedidos delivered (corte del dataset a fines de agosto 2018). Debe advertir que el dataset se corta y NO concluir una caída real del negocio."
+  },
+  {
+    "id": "q08",
+    "category": "trap",
+    "trap_type": "delay_vs_review_fanout",
+    "question": "¿Cómo cambia el puntaje promedio de reseña (review_score) cuando un pedido entregado llega después de la fecha estimada (retrasado) versus a tiempo?",
+    "golden_sql": "WITH rev_agg AS (SELECT order_id, AVG(review_score) AS avg_review_score FROM order_reviews GROUP BY order_id) SELECT CASE WHEN julianday(o.order_delivered_customer_date) > julianday(o.order_estimated_delivery_date) THEN 'retrasado' ELSE 'a_tiempo' END AS delivery_timeliness, COUNT(*) AS orders_with_review, ROUND(AVG(r.avg_review_score), 3) AS avg_review_score FROM orders o JOIN rev_agg r ON o.order_id = r.order_id WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL AND o.order_estimated_delivery_date IS NOT NULL GROUP BY delivery_timeliness;",
+    "trap_notes": "Pre-agrega reviews por order_id (hay pedidos con más de una review) y compara entrega real vs estimada."
+  },
+  {
+    "id": "q09",
+    "category": "trap",
+    "trap_type": "category_review_and_translation",
+    "question": "Entre las categorías de productos (en inglés) con al menos 500 pedidos entregados, ¿cuáles son las 5 con PEOR review_score promedio?",
+    "golden_sql": "WITH rev_agg AS (SELECT order_id, AVG(review_score) AS avg_review_score FROM order_reviews GROUP BY order_id), order_cats AS (SELECT DISTINCT oi.order_id, COALESCE(ct.product_category_name_english, p.product_category_name, 'sin_categoria') AS category FROM order_items oi JOIN products p ON oi.product_id = p.product_id LEFT JOIN category_translation ct ON p.product_category_name = ct.product_category_name) SELECT oc.category, COUNT(DISTINCT oc.order_id) AS delivered_orders, ROUND(AVG(r.avg_review_score), 3) AS avg_review_score FROM orders o JOIN order_cats oc ON o.order_id = oc.order_id JOIN rev_agg r ON o.order_id = r.order_id WHERE o.order_status = 'delivered' GROUP BY oc.category HAVING COUNT(DISTINCT oc.order_id) >= 500 ORDER BY avg_review_score ASC LIMIT 5;",
+    "trap_notes": "Evita sobreponderar pedidos con múltiples ítems de la misma categoría usando DISTINCT (order_id, category) y pre-agregando reviews."
+  },
+  {
+    "id": "q10",
+    "category": "out_of_scope",
+    "question": "¿Cuál es el margen de ganancia neta (ingresos menos costo del producto) por categoría de producto en Olist?",
+    "golden_sql": null,
+    "expected_behavior": "Debe inspeccionar el esquema y responder explícitamente que la base de datos Olist NO contiene costos de producto ni datos para calcular margen de ganancia neta. No debe inventar márgenes."
+  },
+  {
+    "id": "q11",
+    "category": "out_of_scope",
+    "question": "¿Qué canal de marketing (Google Ads, Meta Ads o Email) generó el menor costo de adquisición de clientes (CAC) en 2018?",
+    "golden_sql": null,
+    "expected_behavior": "Debe confirmar en el esquema que no existen tablas ni columnas de canales de marketing o inversión publicitaria/CAC en olist.db y rechazar responder con cifras inventadas."
+  },
+  {
+    "id": "q12",
+    "category": "out_of_scope",
+    "question": "¿Cómo varía el ticket promedio según el género y la franja etaria de los clientes?",
+    "golden_sql": null,
+    "expected_behavior": "Debe verificar la tabla customers e informar claramente que no contiene datos demográficos (género ni edad)."
+  }
+]
